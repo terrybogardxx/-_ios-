@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+multi_mirror.py —— 多台 Android 手机同时投屏到电脑
+
+技术栈：adb + ffmpeg + PySide6
+  - 采集：adb exec-out screenrecord --output-format=h264 -   (H.264 裸流)
+  - 解码：ffmpeg 子进程解码为 rawvideo rgb24
+  - 显示：PySide6 网格布局，每台设备一个窗口
+
+依赖：
+  pip install PySide6
+  系统需安装 adb (Android Platform Tools) 与 ffmpeg，并在 PATH 中
+
+用法：
+  python multi_mirror.py
+"""
+
+import re
+import sys
+import time
+import shutil
+import threading
+import subprocess
+
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, Slot
+from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QLabel, QGridLayout, QVBoxLayout,
+    QHBoxLayout, QSpinBox, QPushButton, QMessageBox, QFrame
+)
+
+# ---------------------------------------------------------------- 配置 ----
+ADB = "adb"
+FFMPEG = "ffmpeg"
+
+MAX_LONG_SIDE = 960      # 投屏画面长边像素（越大越清晰，越吃 CPU/带宽）
+BITRATE = "8M"           # screenrecord 码率
+UI_MAX_FPS = 25          # 界面刷新上限，防止 CPU 打满
+SNAPSHOT_INTERVAL = 0.15 # 降级截图模式的轮询间隔（秒）
+SCAN_INTERVAL_MS = 2000  # 设备扫描间隔
+
+
+# ------------------------------------------------------------ ADB 工具 ----
+def run_adb(*args, timeout=10):
+    return subprocess.run([ADB, *args], capture_output=True, timeout=timeout)
+
+
+def list_devices():
+    """返回已授权在线设备的 serial 列表"""
+    try:
+        out = run_adb("devices").stdout.decode(errors="ignore")
+    except Exception:
+        return []
+    devs = []
+    for line in out.splitlines()[1:]:
+        line = line.strip()
+        if not line or "\t" not in line:
+            continue
+        serial, state = line.split("\t", 1)
+        if state.strip() == "device":
+            devs.append(serial.strip())
+    return devs
+
+
+def get_screen_size(serial):
+    """获取手机屏幕分辨率"""
+    try:
+        out = run_adb("-s", serial, "shell", "wm", "size").stdout.decode(errors="ignore")
+    except Exception:
+        return 1080, 1920
+    m = re.search(r"Override size:\s*(\d+)x(\d+)", out) or \
+        re.search(r"Physical size:\s*(\d+)x(\d+)", out)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    return 1080, 1920
+
+
+def fit_size(w, h, max_long=MAX_LONG_SIDE):
+    """按长边缩放，并对齐到 16 的倍数（screenrecord 的硬性要求）"""
+    scale = min(1.0, max_long / max(w, h))
+    nw, nh = int(w * scale), int(h * scale)
+    nw = max(16, nw - nw % 16)
+    nh = max(16, nh - nh % 16)
+    return nw, nh
+
+
+# ------------------------------------------------------- 单设备采集线程 ----
+class MirrorWorker(QThread):
+    """一台设备 = 一个线程：adb 采集 -> ffmpeg 解码 -> 发 QImage"""
+    frame_ready = Signal(QImage)
+    info = Signal(str)
+
+    def __init__(self, serial, parent=None):
+        super().__init__(parent)
+        self.serial = serial
+        self._stop = threading.Event()
+        self._procs = []
+        self._use_stream = True
+
+    # ---- 外部调用 ----
+    def stop(self):
+        self._stop.set()
+        for p in list(self._procs):
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+    # ---- 线程主体 ----
+    def run(self):
+        if self._use_stream:
+            try:
+                self._run_stream()
+                return
+            except Exception as e:
+                self.info.emit(f"{self.serial} 流模式失败({e})，降级为截图模式")
+                self._use_stream = False
+        self._run_snapshot()
+
+    # ---------------- H.264 流模式 ----------------
+    def _run_stream(self):
+        w, h = get_screen_size(self.serial)
+        vw, vh = fit_size(w, h)
+        frame_bytes = vw * vh * 3
+        fail_count = 0
+        self.info.emit(f"{self.serial} 流模式 {vw}x{vh}")
+
+        while not self._stop.is_set():
+            got_frame = False
+            adb_p = ff_p = None
+            try:
+                adb_p = subprocess.Popen(
+                    [ADB, "-s", self.serial, "exec-out", "screenrecord",
+                     "--output-format=h264",
+                     f"--bit-rate={BITRATE}",
+                     "--time-limit=180",
+                     f"--size={vw}x{vh}", "-"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+                self._procs.append(adb_p)
+
+                ff_p = subprocess.Popen(
+                    [FFMPEG, "-hide_banner", "-loglevel", "error",
+                     "-fflags", "nobuffer", "-flags", "low_delay",
+                     "-analyzeduration", "0", "-probesize", "1048576",
+                     "-f", "h264", "-i", "pipe:0",
+                     "-vf", f"scale={vw}:{vh}",
+                     "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+                    stdin=adb_p.stdout, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, bufsize=0)
+                self._procs.append(ff_p)
+                adb_p.stdout.close()   # 交给 ffmpeg 独占
+
+                out = ff_p.stdout
+                while not self._stop.is_set():
+                    buf = self._read_exact(out, frame_bytes)
+                    if buf is None:
+                        break
+                    got_frame = True
+                    img = QImage(buf, vw, vh, vw * 3,
+                                 QImage.Format.Format_RGB888).copy()
+                    self.frame_ready.emit(img)
+            except Exception as e:
+                self.info.emit(f"{self.serial} 流异常: {e}")
+            finally:
+                for p in (ff_p, adb_p):
+                    if p:
+                        try:
+                            p.kill()
+                            p.wait(timeout=2)
+                        except Exception:
+                            pass
+                        if p in self._procs:
+                            self._procs.remove(p)
+
+            if self._stop.is_set():
+                break
+
+            # 连续失败（设备掉线 / 不支持 screenrecord）则降级
+            fail_count = 0 if got_frame else fail_count + 1
+            if fail_count >= 3:
+                raise RuntimeError("screenrecord 连续无输出")
+            self._stop.wait(0.8)
+
+    @staticmethod
+    def _read_exact(pipe, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = pipe.read(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    # ---------------- 截图降级模式 ----------------
+    def _run_snapshot(self):
+        self.info.emit(f"{self.serial} 截图模式(低帧率)")
+        while not self._stop.is_set():
+            try:
+                raw = subprocess.run(
+                    [ADB, "-s", self.serial, "exec-out", "screencap", "-p"],
+                    capture_output=True, timeout=15).stdout
+                if raw:
+                    img = QImage.fromData(raw, "PNG")
+                    if not img.isNull():
+                        self.frame_ready.emit(img)
+            except Exception:
+                pass
+            self._stop.wait(SNAPSHOT_INTERVAL)
+
+
+# ------------------------------------------------------------ 单个画面 ----
+class DeviceView(QFrame):
+    def __init__(self, serial, parent=None):
+        super().__init__(parent)
+        self.serial = serial
+        self._img = None
+        self._last_paint = 0.0
+
+        self.setFrameShape(QFrame.StyledPanel)
+        self.setStyleSheet("DeviceView{background:#1a1a1a;border:1px solid #333;}")
+
+        self.title = QLabel(serial)
+        self.title.setStyleSheet("color:#7fd1ff;font-size:12px;padding:2px 4px;")
+        self.title.setAlignment(Qt.AlignCenter)
+
+        self.screen = QLabel("连接中…")
+        self.screen.setAlignment(Qt.AlignCenter)
+        self.screen.setStyleSheet("color:#777;background:#000;")
+        self.screen.setMinimumSize(180, 140)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(2, 2, 2, 2)
+        lay.setSpacing(2)
+        lay.addWidget(self.title)
+        lay.addWidget(self.screen, 1)
+
+    @Slot(QImage)
+    def on_frame(self, img):
+        now = time.monotonic()
+        if now - self._last_paint < 1.0 / UI_MAX_FPS:
+            return
+        self._last_paint = now
+        self._img = img
+        self._repaint()
+
+    def _repaint(self):
+        if self._img is None:
+            return
+        target = self.screen.size()
+        if target.width() < 2 or target.height() < 2:
+            return
+        pm = QPixmap.fromImage(self._img).scaled(
+            target, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.screen.setPixmap(pm)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._repaint()
+
+
+# -------------------------------------------------------------- 主窗口 ----
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("多机投屏控制台 — adb + ffmpeg + PySide6")
+        self.resize(1280, 800)
+        self.setStyleSheet("QMainWindow{background:#0d0d0d;}")
+
+        self.views = {}      # serial -> DeviceView
+        self.workers = {}    # serial -> MirrorWorker
+
+        # ---- 顶部工具条 ----
+        bar = QWidget()
+        hb = QHBoxLayout(bar)
+        hb.setContentsMargins(8, 6, 8, 6)
+
+        hb.addWidget(QLabel("每行列数:"))
+        self.cols = QSpinBox()
+        self.cols.setRange(1, 8)
+        self.cols.setValue(2)
+        self.cols.valueChanged.connect(self.relayout)
+        hb.addWidget(self.cols)
+
+        self.btn_refresh = QPushButton("立即扫描")
+        self.btn_refresh.clicked.connect(lambda: self.scan(force=True))
+        hb.addWidget(self.btn_refresh)
+
+        self.status = QLabel("就绪")
+        self.status.setStyleSheet("color:#8f8;padding-left:12px;")
+        hb.addWidget(self.status, 1)
+
+        # ---- 网格区 ----
+        self.grid_host = QWidget()
+        self.grid = QGridLayout(self.grid_host)
+        self.grid.setContentsMargins(6, 6, 6, 6)
+        self.grid.setSpacing(6)
+
+        root = QWidget()
+        v = QVBoxLayout(root)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(bar)
+        v.addWidget(self.grid_host, 1)
+        self.setCentralWidget(root)
+
+        # ---- 定时扫描设备 ----
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.scan)
+        self.timer.start(SCAN_INTERVAL_MS)
+        self.scan(force=True)
+
+    # ---------- 设备增删 ----------
+    def scan(self, force=False):
+        serials = set(list_devices())
+
+        # 新增
+        for s in sorted(serials - set(self.views)):
+            self._add_device(s)
+        # 移除
+        for s in list(self.views):
+            if s not in serials:
+                self._remove_device(s)
+
+        self.status.setText(
+            f"在线设备 {len(self.views)} 台 | adb={'OK' if shutil.which(ADB) else '缺失'} "
+            f"| ffmpeg={'OK' if shutil.which(FFMPEG) else '缺失'}"
+        )
+        if force:
+            self.relayout()
+
+    def _add_device(self, serial):
+        view = DeviceView(serial)
+        worker = MirrorWorker(serial)
+        worker.frame_ready.connect(view.on_frame)
+        worker.info.connect(lambda msg, s=serial: print("[%s] %s" % (s, msg)))
+        self.views[serial] = view
+        self.workers[serial] = worker
+        worker.start()
+        self.relayout()
+
+    def _remove_device(self, serial):
+        w = self.workers.pop(serial, None)
+        if w:
+            w.stop()
+            w.wait(2000)
+        v = self.views.pop(serial, None)
+        if v:
+            v.setParent(None)
+            v.deleteLater()
+        self.relayout()
+
+    # ---------- 重新排版 ----------
+    def relayout(self):
+        while self.grid.count():
+            self.grid.takeAt(0)
+        cols = self.cols.value()
+        for i, s in enumerate(sorted(self.views)):
+            self.grid.addWidget(self.views[s], i // cols, i % cols)
+        rows = (len(self.views) + cols - 1) // cols
+        for r in range(rows):
+            self.grid.setRowStretch(r, 1)
+        for c in range(cols):
+            self.grid.setColumnStretch(c, 1)
+
+    def closeEvent(self, e):
+        for w in self.workers.values():
+            w.stop()
+        for w in self.workers.values():
+            w.wait(2000)
+        super().closeEvent(e)
+
+
+# ---------------------------------------------------------------- main ----
+def main():
+    if not shutil.which(ADB):
+        print("警告: 未找到 adb，请安装 Android Platform Tools 并加入 PATH")
+    if not shutil.which(FFMPEG):
+        print("警告: 未找到 ffmpeg，请安装并加入 PATH")
+
+    app = QApplication(sys.argv)
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
